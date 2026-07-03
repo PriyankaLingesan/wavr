@@ -1,3 +1,7 @@
+# Project: AI Multimodal Virtual Mouse
+# Developer: Mohanapriya Kumar and Priyanka Lingesan
+# Institution: Vellore Institute of Technology (VIT)
+
 """
 main.py
 =======
@@ -62,7 +66,7 @@ class CalibrationModel(BaseModel):
     frame_margin_x: float = Field(0.15, ge=0.0, le=0.45)
     frame_margin_y: float = Field(0.15, ge=0.0, le=0.45)
     smoothing: float = Field(5.0, ge=1.0, le=20.0)
-    pinch_threshold: float = Field(0.05, ge=0.01, le=0.30)
+    pinch_threshold: float = Field(0.10, ge=0.01, le=0.30)
     scroll_sensitivity: float = Field(1.0, ge=0.1, le=5.0)
 
     def to_config(self) -> CalibrationConfig:
@@ -143,6 +147,7 @@ async def lifespan(app: FastAPI):
     global _broadcast_task
     _broadcast_task = asyncio.create_task(_broadcast_loop())
     logger.info("Application startup complete (dry_run=%s).", DRY_RUN)
+    logger.info("AI Virtual Mouse System Initialized successfully - Developed by Mohanapriya Kumar and Priyanka Lingesan")
     try:
         yield
     finally:
@@ -157,7 +162,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="AI Virtual Mouse & Gesture Control",
+    title="AI Virtual Mouse Gesture Control System by Mohanapriya Kumar and Priyanka Lingesan",
     description="Control your computer with hand gestures via webcam.",
     version="1.0.0",
     lifespan=lifespan,
@@ -317,6 +322,7 @@ def main() -> None:
         threading.Timer(1.5, lambda: webbrowser.open(url)).start()
 
     logger.info("Starting server at %s", url)
+    logger.info("AI Virtual Mouse System Initialized successfully - Developed by Mohanapriya Kumar and Priyanka Lingesan")
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

@@ -1,3 +1,7 @@
+# Project: AI Multimodal Virtual Mouse
+# Developer: Mohanapriya Kumar and Priyanka Lingesan
+# Institution: Vellore Institute of Technology (VIT)
+
 """
 gesture_controller.py
 ======================
@@ -67,8 +71,10 @@ INDEX_TIP = 8
 MIDDLE_MCP = 9
 MIDDLE_PIP = 10
 MIDDLE_TIP = 12
+RING_MCP = 13
 RING_PIP = 14
 RING_TIP = 16
+PINKY_MCP = 17
 PINKY_PIP = 18
 PINKY_TIP = 20
 
@@ -84,8 +90,11 @@ class Gesture(str, Enum):
     DRAG = "Drag"
     SCROLL_UP = "Scroll Up"
     SCROLL_DOWN = "Scroll Down"
-    VOLUME = "Volume Control"
     SCREENSHOT = "Screenshot"
+    ZOOM_IN = "Zoom In"
+    ZOOM_OUT = "Zoom Out"
+    VOLUME_UP = "Volume Up"
+    VOLUME_DOWN = "Volume Down"
 
 
 class GestureController:
@@ -131,11 +140,25 @@ class GestureController:
         self._mp_styles = None
 
         # State-machine bookkeeping.
-        self._candidate: Gesture = Gesture.NONE
+        self._candidate = Gesture.NONE
         self._candidate_count = 0
-        self._pinch_frames = 0
-        self._last_pinch_release_ts = 0.0
-        self._pending_single_click = False
+
+        # Smoothed distances for pinch and touch gestures to prevent jitter
+        self._smooth_thumb_index = 1.0
+        self._smooth_thumb_middle = 1.0
+        self._smooth_index_middle = 1.0
+
+        # State tracking for pinch click/drag/double click machine
+        self._is_pinched = False
+        self._pinch_start_time = 0.0
+        self._last_quick_pinch_release_time = 0.0
+        self._is_double_clicking = False
+        self._is_right_clicking = False
+        self._drag_active = False
+
+        # Stark Tech Hologram Suit Constructor HUD variables
+        self._last_volume_ts = 0.0
+        self._last_zoom_ts = 0.0
 
     # --------------------------------------------------------------------- #
     # Lifecycle
@@ -283,7 +306,11 @@ class GestureController:
         if hand_detected:
             landmarks = results.multi_hand_landmarks[0]
             pts = self._landmarks_to_pixels(landmarks, w, h)
-            gesture = self._interpret(pts, w, h)
+            self._latest_pts = pts
+            hand_label = "Right"
+            if results.multi_handedness:
+                hand_label = results.multi_handedness[0].classification[0].label
+            gesture = self._interpret(pts, w, h, hand_label)
             if self._draw_overlay:
                 self._mp_draw.draw_landmarks(  # type: ignore[union-attr]
                     frame,
@@ -299,7 +326,13 @@ class GestureController:
             self._smoother.reset()
             self._candidate = Gesture.NONE
             self._candidate_count = 0
-            self._pinch_frames = 0
+            self._is_pinched = False
+            self._is_double_clicking = False
+            self._is_right_clicking = False
+            self._drag_active = False
+            self._smooth_thumb_index = 1.0
+            self._smooth_index_middle = 1.0
+            self._latest_pts = {}
 
         self._state.update(
             hand_detected=hand_detected, active_gesture=gesture.value, tracking=True
@@ -335,6 +368,78 @@ class GestureController:
             self._finger_up(pts, PINKY_TIP, PINKY_PIP),
         ]
 
+    @staticmethod
+    def _is_finger_extended_up(pts: Dict[int, Tuple[float, float]], tip: int, pip: int, mcp: int) -> bool:
+        """A finger is extended UP when tip y < pip y < mcp y."""
+        return pts[tip][1] < pts[pip][1] < pts[mcp][1]
+
+    @staticmethod
+    def _is_finger_extended_down(pts: Dict[int, Tuple[float, float]], tip: int, pip: int, mcp: int) -> bool:
+        """A finger is extended DOWN when tip y > pip y > mcp y."""
+        return pts[tip][1] > pts[pip][1] > pts[mcp][1]
+
+    def _is_4_fingers_pointing_up(self, pts: Dict[int, Tuple[float, float]]) -> bool:
+        """Verify Index, Middle, Ring, Pinky are all extended and pointing UP relative to MCPs and wrist."""
+        for tip, pip, mcp in [
+            (INDEX_TIP, INDEX_PIP, INDEX_MCP),
+            (MIDDLE_TIP, MIDDLE_PIP, MIDDLE_MCP),
+            (RING_TIP, RING_PIP, RING_MCP),
+            (PINKY_TIP, PINKY_PIP, PINKY_MCP)
+        ]:
+            # Finger must be extended (not folded)
+            if self._is_finger_folded(pts, tip, mcp):
+                return False
+            # Finger tip must be above the MCP and wrist
+            if pts[tip][1] >= pts[mcp][1] or pts[tip][1] >= pts[WRIST][1]:
+                return False
+        return True
+
+    def _is_4_fingers_pointing_down(self, pts: Dict[int, Tuple[float, float]]) -> bool:
+        """Verify Index, Middle, Ring, Pinky are all extended and pointing DOWN relative to MCPs and wrist."""
+        for tip, pip, mcp in [
+            (INDEX_TIP, INDEX_PIP, INDEX_MCP),
+            (MIDDLE_TIP, MIDDLE_PIP, MIDDLE_MCP),
+            (RING_TIP, RING_PIP, RING_MCP),
+            (PINKY_TIP, PINKY_PIP, PINKY_MCP)
+        ]:
+            # Finger must be extended (not folded)
+            if self._is_finger_folded(pts, tip, mcp):
+                return False
+            # Finger tip must be below the MCP and wrist
+            if pts[tip][1] <= pts[mcp][1] or pts[tip][1] <= pts[WRIST][1]:
+                return False
+        return True
+
+    def _is_finger_folded(self, pts: Dict[int, Tuple[float, float]], tip: int, mcp: int) -> bool:
+        hand_size = euclidean_distance(pts[WRIST], pts[INDEX_MCP]) or 1.0
+        return (euclidean_distance(pts[tip], pts[mcp]) / hand_size) < 0.6
+
+    def _is_thumbs_up(self, pts: Dict[int, Tuple[float, float]]) -> bool:
+        # Other fingers folded
+        if not (self._is_finger_folded(pts, INDEX_TIP, INDEX_MCP) and
+                self._is_finger_folded(pts, MIDDLE_TIP, MIDDLE_MCP) and
+                self._is_finger_folded(pts, RING_TIP, RING_MCP) and
+                self._is_finger_folded(pts, PINKY_TIP, PINKY_MCP)):
+            return False
+        # Thumb extended and tip is above thumb MCP
+        hand_size = euclidean_distance(pts[WRIST], pts[INDEX_MCP]) or 1.0
+        thumb_extended = (euclidean_distance(pts[THUMB_TIP], pts[INDEX_MCP]) / hand_size) > 0.6
+        thumb_up = pts[THUMB_TIP][1] < pts[2][1]
+        return thumb_extended and thumb_up
+
+    def _is_thumbs_down(self, pts: Dict[int, Tuple[float, float]]) -> bool:
+        # Other fingers folded
+        if not (self._is_finger_folded(pts, INDEX_TIP, INDEX_MCP) and
+                self._is_finger_folded(pts, MIDDLE_TIP, MIDDLE_MCP) and
+                self._is_finger_folded(pts, RING_TIP, RING_MCP) and
+                self._is_finger_folded(pts, PINKY_TIP, PINKY_MCP)):
+            return False
+        # Thumb extended and tip is below thumb MCP
+        hand_size = euclidean_distance(pts[WRIST], pts[INDEX_MCP]) or 1.0
+        thumb_extended = (euclidean_distance(pts[THUMB_TIP], pts[INDEX_MCP]) / hand_size) > 0.6
+        thumb_down = pts[THUMB_TIP][1] > pts[2][1]
+        return thumb_extended and thumb_down
+
     def _normalised_pinch(
         self, pts: Dict[int, Tuple[float, float]], tip_a: int, tip_b: int, w: int, h: int
     ) -> float:
@@ -351,112 +456,201 @@ class GestureController:
     # Gesture interpretation + state machine
     # --------------------------------------------------------------------- #
     def _interpret(
-        self, pts: Dict[int, Tuple[float, float]], w: int, h: int
+        self, pts: Dict[int, Tuple[float, float]], w: int, h: int, hand_label: str
     ) -> Gesture:
         cfg = self._state.calibration
-        fingers = self._fingers_up(pts)
-        index_up, middle_up, ring_up, pinky_up = fingers
+        hand_size = euclidean_distance(pts[WRIST], pts[INDEX_MCP]) or 1.0
 
-        thumb_index = self._normalised_pinch(pts, THUMB_TIP, INDEX_TIP, w, h)
-        thumb_middle = self._normalised_pinch(pts, THUMB_TIP, MIDDLE_TIP, w, h)
-        is_index_pinch = thumb_index < cfg.pinch_threshold
-        is_middle_pinch = thumb_middle < cfg.pinch_threshold
+        # Print hand label and calibration info dynamically
+        if not hasattr(self, "_calibration_counter"):
+            self._calibration_counter = 0
+        self._calibration_counter += 1
+        if self._calibration_counter % 10 == 0:
+            thumb_index_dist = self._normalised_pinch(pts, THUMB_TIP, INDEX_TIP, w, h)
+            print(
+                f"[CALIBRATION] Hand: {hand_label} - Thumb-Index Dist Raw: {thumb_index_dist:.4f}, "
+                f"Threshold: {cfg.pinch_threshold:.4f}"
+            )
 
-        # ---- Screenshot: three fingers up (index+middle+ring, pinky down) --- #
-        if index_up and middle_up and ring_up and not pinky_up:
-            self._reset_pinch_machine()
-            self._mouse.screenshot()
-            return Gesture.SCREENSHOT
+        if hand_label == "Left":
+            # ------------------------------------------------------------- #
+            # LEFT HAND CONTROLS
+            # ------------------------------------------------------------- #
+            
+            # Helper states for left hand
+            thumb_extended = (euclidean_distance(pts[THUMB_TIP], pts[INDEX_MCP]) / hand_size) > 0.6
+            index_extended = not self._is_finger_folded(pts, INDEX_TIP, INDEX_MCP)
+            middle_extended = not self._is_finger_folded(pts, MIDDLE_TIP, MIDDLE_MCP)
+            ring_extended = not self._is_finger_folded(pts, RING_TIP, RING_MCP)
+            pinky_extended = not self._is_finger_folded(pts, PINKY_TIP, PINKY_MCP)
 
-        # ---- Scroll: index + middle up together --------------------------- #
-        if index_up and middle_up and not ring_up and not pinky_up:
-            self._reset_pinch_machine()
-            return self._handle_scroll(pts, h, cfg)
+            # Zoom In: Left hand fully open (all 5 fingers extended wide apart)
+            if thumb_extended and index_extended and middle_extended and ring_extended and pinky_extended:
+                now = time.perf_counter()
+                if now - self._last_zoom_ts > 0.3:
+                    self._last_zoom_ts = now
+                    try:
+                        import pyautogui
+                        pyautogui.hotkey("ctrl", "+", _pause=False)
+                    except Exception as exc:
+                        logger.error("Zoom In failed: %s", exc)
+                return Gesture.ZOOM_IN
 
-        # ---- Volume: index + pinky up (sign-of-the-horns) ----------------- #
-        if index_up and pinky_up and not middle_up and not ring_up:
-            self._reset_pinch_machine()
-            return self._handle_volume(pts, w, cfg)
+            # Zoom Out: Left hand forms a closed fist
+            thumb_folded = (euclidean_distance(pts[THUMB_TIP], pts[INDEX_MCP]) / hand_size) < 0.5
+            index_folded = self._is_finger_folded(pts, INDEX_TIP, INDEX_MCP)
+            middle_folded = self._is_finger_folded(pts, MIDDLE_TIP, MIDDLE_MCP)
+            ring_folded = self._is_finger_folded(pts, RING_TIP, RING_MCP)
+            pinky_folded = self._is_finger_folded(pts, PINKY_TIP, PINKY_MCP)
 
-        # ---- Right click: thumb + middle pinch ---------------------------- #
-        if is_middle_pinch and not is_index_pinch:
-            self._reset_pinch_machine()
-            if self._mouse.right_click():
+            if thumb_folded and index_folded and middle_folded and ring_folded and pinky_folded:
+                now = time.perf_counter()
+                if now - self._last_zoom_ts > 0.3:
+                    self._last_zoom_ts = now
+                    try:
+                        import pyautogui
+                        pyautogui.hotkey("ctrl", "-", _pause=False)
+                    except Exception as exc:
+                        logger.error("Zoom Out failed: %s", exc)
+                return Gesture.ZOOM_OUT
+
+            # Volume Up: Left hand "Thumbs Up" gesture
+            if self._is_thumbs_up(pts):
+                if self._is_pinched:
+                    self._is_pinched = False
+                    self._drag_active = False
+                    self._mouse.stop_drag()
+                now = time.perf_counter()
+                if now - self._last_volume_ts > 0.2:
+                    self._last_volume_ts = now
+                    self._mouse.set_volume_direction(+1)
+                return Gesture.VOLUME_UP
+
+            # Volume Down: Left hand "Thumbs Down" gesture
+            if self._is_thumbs_down(pts):
+                if self._is_pinched:
+                    self._is_pinched = False
+                    self._drag_active = False
+                    self._mouse.stop_drag()
+                now = time.perf_counter()
+                if now - self._last_volume_ts > 0.2:
+                    self._last_volume_ts = now
+                    self._mouse.set_volume_direction(-1)
+                return Gesture.VOLUME_DOWN
+
+        elif hand_label == "Right":
+            # ------------------------------------------------------------- #
+            # RIGHT HAND CONTROLS
+            # ------------------------------------------------------------- #
+            
+            # Calculate raw normalized distances
+            thumb_index_dist = self._normalised_pinch(pts, THUMB_TIP, INDEX_TIP, w, h)
+            index_middle_dist = self._normalised_pinch(pts, INDEX_TIP, MIDDLE_TIP, w, h)
+
+            # Smooth distances using exponential moving average (EMA)
+            self._smooth_thumb_index = self._smooth_thumb_index * 0.7 + thumb_index_dist * 0.3
+            self._smooth_index_middle = self._smooth_index_middle * 0.7 + index_middle_dist * 0.3
+
+            # Finger extension states for screenshot / scroll
+            index_extended = not self._is_finger_folded(pts, INDEX_TIP, INDEX_MCP)
+            middle_extended = not self._is_finger_folded(pts, MIDDLE_TIP, MIDDLE_MCP)
+            ring_extended = not self._is_finger_folded(pts, RING_TIP, RING_MCP)
+            pinky_folded = self._is_finger_folded(pts, PINKY_TIP, PINKY_MCP)
+
+            is_left_click_pinch = self._smooth_thumb_index < cfg.pinch_threshold
+
+            # Screenshot Gesture: Index, Middle, Ring extended UP, Pinky curled down
+            if index_extended and middle_extended and ring_extended and pinky_folded:
+                if pts[INDEX_TIP][1] < pts[WRIST][1]:
+                    if self._is_pinched:
+                        self._is_pinched = False
+                        self._drag_active = False
+                        self._mouse.stop_drag()
+                    self._mouse.screenshot()
+                    return Gesture.SCREENSHOT
+
+            # Scrolling Gestures: 4 fingers extended pointing UP / DOWN
+            if self._is_4_fingers_pointing_up(pts):
+                if self._is_pinched:
+                    self._is_pinched = False
+                    self._drag_active = False
+                    self._mouse.stop_drag()
+                scroll_amount = int(12 * cfg.scroll_sensitivity)
+                scroll_amount = max(1, scroll_amount)
+                self._mouse.scroll(scroll_amount)
+                return Gesture.SCROLL_UP
+
+            if self._is_4_fingers_pointing_down(pts):
+                if self._is_pinched:
+                    self._is_pinched = False
+                    self._drag_active = False
+                    self._mouse.stop_drag()
+                scroll_amount = int(12 * cfg.scroll_sensitivity)
+                scroll_amount = max(1, scroll_amount)
+                self._mouse.scroll(-scroll_amount)
+                return Gesture.SCROLL_DOWN
+
+            # Right Click: Touch Index finger + Middle finger tips together
+            is_right_click_touch = self._smooth_index_middle < cfg.pinch_threshold
+            if is_right_click_touch:
+                if self._is_pinched:
+                    self._is_pinched = False
+                    self._drag_active = False
+                    self._mouse.stop_drag()
+                if not self._is_right_clicking:
+                    self._is_right_clicking = True
+                    self._mouse.right_click()
                 return Gesture.RIGHT_CLICK
-            return Gesture.RIGHT_CLICK
+            else:
+                self._is_right_clicking = False
 
-        # ---- Left click / double click / drag: thumb + index pinch -------- #
-        if is_index_pinch:
-            return self._handle_index_pinch(pts, w, h, cfg)
+            # Left Click, Double Click & Drag: Thumb and Index pinch
+            if is_left_click_pinch:
+                now = time.perf_counter()
+                if not self._is_pinched:
+                    self._is_pinched = True
+                    self._pinch_start_time = now
+                    self._drag_active = False
 
-        # ---- Pinch just released: resolve click vs drag end --------------- #
-        gesture = self._resolve_pinch_release()
-        if gesture is not None:
-            # Still move the cursor while resolving.
-            self._move_cursor(pts, w, h, cfg)
-            return gesture
+                # Move cursor while pinching
+                self._move_cursor(pts, w, h, cfg)
 
-        # ---- Default: move cursor with index finger ----------------------- #
-        if index_up:
-            self._move_cursor(pts, w, h, cfg)
-            return Gesture.MOVE
+                # Check if duration exceeds 400ms to activate drag
+                pinch_duration = now - self._pinch_start_time
+                if pinch_duration >= 0.4:
+                    if not self._drag_active:
+                        self._mouse.start_drag()  # mouseDown engaged
+                        self._drag_active = True
+                    return Gesture.DRAG
+                else:
+                    return Gesture.LEFT_CLICK
+            else:
+                if self._is_pinched:
+                    self._is_pinched = False
+                    now = time.perf_counter()
+                    if self._drag_active:
+                        self._mouse.stop_drag()  # mouseUp released
+                        self._drag_active = False
+                    else:
+                        # Quick pinch release -> click logic
+                        pinch_duration = now - self._pinch_start_time
+                        if pinch_duration < 0.4:
+                            time_since_last_release = now - self._last_quick_pinch_release_time
+                            if time_since_last_release <= 0.5:
+                                # Double click triggered on second quick release
+                                self._mouse.double_click()
+                                self._last_quick_pinch_release_time = 0.0
+                            else:
+                                # Single left click triggered on quick release
+                                self._mouse.left_click()
+                                self._last_quick_pinch_release_time = now
+
+                # Default: move cursor with index finger if extended
+                if pts[INDEX_TIP][1] < pts[INDEX_PIP][1] and index_extended:
+                    self._move_cursor(pts, w, h, cfg)
+                    return Gesture.MOVE
 
         return Gesture.NONE
-
-    def _handle_index_pinch(
-        self, pts: Dict[int, Tuple[float, float]], w: int, h: int, cfg: CalibrationConfig
-    ) -> Gesture:
-        """Handle a sustained thumb+index pinch (click / drag candidate)."""
-        self._pinch_frames += 1
-        # Long hold -> drag.
-        if self._pinch_frames >= self._DRAG_HOLD_FRAMES:
-            if not self._mouse.is_dragging:
-                self._mouse.start_drag()
-            self._move_cursor(pts, w, h, cfg)
-            return Gesture.DRAG
-        # Short pinch -> stays a click candidate; move cursor meanwhile.
-        self._move_cursor(pts, w, h, cfg)
-        return Gesture.LEFT_CLICK
-
-    def _resolve_pinch_release(self) -> Optional[Gesture]:
-        """Called on the first non-pinch frame after a pinch.
-
-        Decides whether the just-finished pinch was a drag-release, a single
-        click, or the first half of a double click.
-        """
-        if self._pinch_frames == 0:
-            return None
-
-        was_drag = self._mouse.is_dragging
-        pinched_frames = self._pinch_frames
-        self._pinch_frames = 0
-
-        if was_drag:
-            self._mouse.stop_drag()
-            return Gesture.DRAG  # drag ended this frame
-
-        # It was a short pinch -> click logic with double-click detection.
-        now = time.perf_counter()
-        if (now - self._last_pinch_release_ts) <= self._DOUBLE_CLICK_WINDOW and self._pending_single_click:
-            # Second quick pinch -> double click.
-            self._pending_single_click = False
-            self._last_pinch_release_ts = now
-            self._mouse.double_click()
-            return Gesture.DOUBLE_CLICK
-
-        # First pinch release -> register a single click immediately and arm
-        # the double-click window.
-        self._last_pinch_release_ts = now
-        self._pending_single_click = True
-        if pinched_frames >= 1:
-            self._mouse.left_click()
-        return Gesture.LEFT_CLICK
-
-    def _reset_pinch_machine(self) -> None:
-        """Reset pinch bookkeeping when a non-pinch gesture takes over."""
-        if self._mouse.is_dragging:
-            self._mouse.stop_drag()
-        self._pinch_frames = 0
 
     # --------------------------------------------------------------------- #
     # Action helpers
@@ -479,41 +673,6 @@ class GestureController:
 
         sx, sy = self._smoother.smooth(target_x, target_y)
         self._mouse.move_to(sx, sy)
-
-    def _handle_scroll(
-        self, pts: Dict[int, Tuple[float, float]], h: int, cfg: CalibrationConfig
-    ) -> Gesture:
-        """Scroll based on whether the two raised fingers point up or down.
-
-        We compare the fingertip height to the wrist: tips well above the
-        wrist scroll up, tips near/below scroll down.
-        """
-        index_tip_y = pts[INDEX_TIP][1]
-        wrist_y = pts[WRIST][1]
-        delta = wrist_y - index_tip_y  # positive when fingers are above wrist
-        magnitude = int(abs(delta) * 0.5 * cfg.scroll_sensitivity)
-        magnitude = max(20, min(120, magnitude))
-        if delta > h * 0.25:
-            self._mouse.scroll(magnitude)
-            return Gesture.SCROLL_UP
-        if delta < h * 0.10:
-            self._mouse.scroll(-magnitude)
-            return Gesture.SCROLL_DOWN
-        return Gesture.SCROLL_UP if delta >= 0 else Gesture.SCROLL_DOWN
-
-    def _handle_volume(
-        self, pts: Dict[int, Tuple[float, float]], w: int, cfg: CalibrationConfig
-    ) -> Gesture:
-        """Adjust volume based on thumb-tip↔index-tip distance.
-
-        A wide gap raises the volume; a narrow gap lowers it.
-        """
-        dist = self._normalised_pinch(pts, THUMB_TIP, INDEX_TIP, w, 1)
-        if dist > 0.9:
-            self._mouse.set_volume_direction(+1)
-        elif dist < 0.5:
-            self._mouse.set_volume_direction(-1)
-        return Gesture.VOLUME
 
     # --------------------------------------------------------------------- #
     # Overlay rendering
@@ -539,13 +698,15 @@ class GestureController:
             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA,
         )
         cv2.putText(
-            frame, f"FPS: {snapshot['fps']:.1f}", (w - 150, 27),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2, cv2.LINE_AA,
+            frame, f"FPS: {snapshot['fps']:.1f}", (w - 120, 27),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (80, 200, 120), 2, cv2.LINE_AA,
         )
         cv2.putText(
-            frame, status, (w - 150, h - 15),
+            frame, status, (w - 120, h - 15),
             cv2.FONT_HERSHEY_SIMPLEX, 0.6, status_color, 2, cv2.LINE_AA,
         )
+
+
 
     def _encode_preview(self, frame: np.ndarray) -> None:
         ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])

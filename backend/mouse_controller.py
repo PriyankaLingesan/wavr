@@ -1,3 +1,7 @@
+# Project: AI Multimodal Virtual Mouse
+# Developer: Mohanapriya Kumar and Priyanka Lingesan
+# Institution: Vellore Institute of Technology (VIT)
+
 """
 mouse_controller.py
 ===================
@@ -55,7 +59,9 @@ class MouseController:
         """
         self._dry_run = dry_run or not _PYAUTOGUI_AVAILABLE
         self._click_cooldown = click_cooldown
-        self._screenshot_dir = screenshot_dir or os.path.expanduser("~")
+        # Target local 'screenshots' folder in project directory purely relatively
+        self._screenshot_dir = screenshot_dir or "screenshots"
+        os.makedirs(self._screenshot_dir, exist_ok=True)
         self._is_dragging = False
         self._last_click_ts = 0.0
         self._last_screenshot_ts = 0.0
@@ -234,7 +240,7 @@ class MouseController:
             return None
         self._last_screenshot_ts = now
 
-        filename = f"gesture_screenshot_{datetime.now():%Y%m%d_%H%M%S}.png"
+        filename = f"suit_snap_{datetime.now():%Y%m%d_%H%M}.png"
         path = os.path.join(self._screenshot_dir, filename)
 
         if self._dry_run:

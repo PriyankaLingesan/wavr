@@ -123,7 +123,7 @@ export default function App() {
       </section>
 
       <footer className="mt-8 pb-4 text-center text-xs text-slate-500">
-        AI Virtual Mouse &amp; Gesture Control System · OpenCV · MediaPipe · FastAPI · React
+        Developed by: Mohanapriya Kumar and Priyanka Lingesan | AI Virtual Mouse &amp; Gesture Control System · OpenCV · MediaPipe · FastAPI · React
       </footer>
     </div>
   );

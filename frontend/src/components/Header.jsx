@@ -10,9 +10,9 @@ export default function Header({ connected }) {
         </div>
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-white">
-            AI Virtual Mouse
+            AI Virtual Mouse Gesture Control System
           </h1>
-          <p className="text-sm text-slate-400">Gesture Control System</p>
+          <p className="text-sm text-slate-400">Developed by: Mohanapriya Kumar and Priyanka Lingesan</p>
         </div>
       </div>
 

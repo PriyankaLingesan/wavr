@@ -182,7 +182,7 @@ class CalibrationConfig:
     frame_margin_x: float = 0.15
     frame_margin_y: float = 0.15
     smoothing: float = 5.0
-    pinch_threshold: float = 0.05
+    pinch_threshold: float = 0.10
     scroll_sensitivity: float = 1.0
 
     def to_dict(self) -> Dict[str, Any]:
